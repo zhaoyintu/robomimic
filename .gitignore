@@ -121,3 +121,14 @@ venv.bak/
 
 # private macros
 macros_private.py
+
+# MCP server files
+.serena/
+
+# Temporary model files
+*_ddim*.pth
+
+# Dataset files
+datasets/
+*.hdf5
+*.h5
