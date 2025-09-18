@@ -57,6 +57,7 @@ import h5py
 import imageio
 import numpy as np
 from copy import deepcopy
+import time  # 添加时间测量
 
 import torch
 
@@ -110,14 +111,35 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
     if return_obs:
         # store observations too
         traj.update(dict(obs=[], next_obs=[]))
+    
+    # 用于存储推理时间
+    inference_times = []
+    
     try:
         for step_i in range(horizon):
 
             # get action from policy
+            inference_start = time.perf_counter()
             act = policy(ob=obs)
+            
+            # 如果使用CUDA，确保同步以获得准确的时间
+            if hasattr(policy.policy, 'device') and policy.policy.device.type == 'cuda':
+                torch.cuda.synchronize()
+            
+            inference_time = (time.perf_counter() - inference_start) * 1000  # 转换为毫秒
+            inference_times.append(inference_time)
+            
+            # 每10步打印一次推理时间和动作信息
+            # if step_i % 10 == 0:
+            #     avg_time = np.mean(inference_times[-10:]) if len(inference_times) >= 10 else np.mean(inference_times)
+            #     print(f"Step {step_i}: 推理时间 {inference_time:.2f} ms, 近期平均 {avg_time:.2f} ms")
+            #     # 打印动作详情（14维：2个机器人各7维）
+            #     print(f"  动作: Robot0[pos:{act[0:3].round(3)}, rot:{act[3:6].round(3)}, grip:{act[6].round(3)}]")
+            #     print(f"        Robot1[pos:{act[7:10].round(3)}, rot:{act[10:13].round(3)}, grip:{act[13].round(3)}]")
 
             # play action
             next_obs, r, done, _ = env.step(act)
+            # print("r: ", r, "done: ", done)  # 打印奖励和done信息
 
             # compute reward
             total_reward += r
@@ -156,6 +178,16 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
         print("WARNING: got rollout exception {}".format(e))
 
     stats = dict(Return=total_reward, Horizon=(step_i + 1), Success_Rate=float(success))
+    
+    # 打印推理时间统计
+    if inference_times:
+        print(f"\n========== 推理时间统计（{len(inference_times)}步） ==========")
+        print(f"平均推理时间: {np.mean(inference_times):.2f} ms")
+        print(f"最小推理时间: {np.min(inference_times):.2f} ms")
+        print(f"最大推理时间: {np.max(inference_times):.2f} ms")
+        print(f"标准差: {np.std(inference_times):.2f} ms")
+        print(f"推理速度: {1000/np.mean(inference_times):.1f} FPS")
+        print("=" * 50 + "\n")
 
     if return_obs:
         # convert list of dict to dict of list for obs dictionaries (for convenient writes to hdf5 dataset)

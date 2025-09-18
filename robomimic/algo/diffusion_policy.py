@@ -281,6 +281,9 @@ class DiffusionPolicyUNet(PolicyAlgo):
         Returns:
             action (torch.Tensor): action tensor [1, Da]
         """
+        import time  # 添加时间测量
+        total_start = time.perf_counter()
+        
         # obs_dict: key: [1,D]
         To = self.algo_config.horizon.observation_horizon
         Ta = self.algo_config.horizon.action_horizon
@@ -288,10 +291,15 @@ class DiffusionPolicyUNet(PolicyAlgo):
         if len(self.action_queue) == 0:
             # no actions left, run inference
             # [1,T,Da]
+            inference_start = time.perf_counter()
             action_sequence = self._get_action_trajectory(obs_dict=obs_dict)
+            inference_time = (time.perf_counter() - inference_start) * 1000
+            # print(f"  [Diffusion] 扩散推理完成: {inference_time:.2f} ms, 生成{action_sequence.shape[1]}步动作")
             
             # put actions into the queue
             self.action_queue.extend(action_sequence[0])
+        # else:
+        #     print(f"  [Diffusion] 从队列获取动作，剩余{len(self.action_queue)}步")
         
         # has action, execute from left to right
         # [Da]
@@ -299,9 +307,14 @@ class DiffusionPolicyUNet(PolicyAlgo):
         
         # [1,Da]
         action = action.unsqueeze(0)
+        
+        total_time = (time.perf_counter() - total_start) * 1000
+        # print(f"  [Diffusion] get_action总耗时: {total_time:.2f} ms")
         return action
         
     def _get_action_trajectory(self, obs_dict, goal_dict=None):
+        import time  # 添加时间测量
+        
         assert not self.nets.training
         To = self.algo_config.horizon.observation_horizon
         Ta = self.algo_config.horizon.action_horizon
@@ -314,12 +327,15 @@ class DiffusionPolicyUNet(PolicyAlgo):
         else:
             raise ValueError
         
+        # print(f"    [扩散详情] 推理步数: {num_inference_timesteps}, 预测长度: {Tp}, 动作维度: {action_dim}")
+        
         # select network
         nets = self.nets
         if self.ema is not None:
             nets = self.ema.averaged_model
         
         # encode obs
+        encode_start = time.perf_counter()
         inputs = {
             "obs": obs_dict,
             "goal": goal_dict
@@ -337,6 +353,8 @@ class DiffusionPolicyUNet(PolicyAlgo):
 
         # reshape observation to (B,obs_horizon*obs_dim)
         obs_cond = obs_features.flatten(start_dim=1)
+        encode_time = (time.perf_counter() - encode_start) * 1000
+        # print(f"    [扩散详情] 观察编码耗时: {encode_time:.2f} ms")
 
         # initialize action from Guassian noise
         noisy_action = torch.randn(
@@ -346,7 +364,11 @@ class DiffusionPolicyUNet(PolicyAlgo):
         # init scheduler
         self.noise_scheduler.set_timesteps(num_inference_timesteps)
 
-        for k in self.noise_scheduler.timesteps:
+        # 扩散去噪过程
+        diffusion_start = time.perf_counter()
+        for i, k in enumerate(self.noise_scheduler.timesteps):
+            step_start = time.perf_counter()
+            
             # predict noise
             noise_pred = nets["policy"]["noise_pred_net"](
                 sample=naction, 
@@ -360,6 +382,13 @@ class DiffusionPolicyUNet(PolicyAlgo):
                 timestep=k,
                 sample=naction
             ).prev_sample
+            
+            step_time = (time.perf_counter() - step_start) * 1000
+            # if i % 10 == 0 or i == len(self.noise_scheduler.timesteps) - 1:
+            #     print(f"    [扩散详情] 步骤 {i+1}/{len(self.noise_scheduler.timesteps)}: {step_time:.2f} ms")
+        
+        # diffusion_time = (time.perf_counter() - diffusion_start) * 1000
+        # print(f"    [扩散详情] 扩散去噪总耗时: {diffusion_time:.2f} ms")
 
         # process action using Ta
         start = To - 1
