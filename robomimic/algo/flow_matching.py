@@ -76,6 +76,8 @@ class FlowMatching(PolicyAlgo):
         
         # action chunking for temporal consistency
         self.action_queue = deque(maxlen=self.action_horizon)
+        # observation history for temporal consistency during rollout
+        self.obs_queue = deque(maxlen=self.observation_horizon)
         
     def _create_networks(self):
         """
@@ -175,6 +177,20 @@ class FlowMatching(PolicyAlgo):
         with TorchUtils.maybe_no_grad(no_grad=validate):
             info = super(FlowMatching, self).train_on_batch(batch, epoch, validate=validate)
             
+            # forward pass
+            predictions = self._forward_training(batch)
+            
+            # compute losses
+            losses = self._compute_losses(predictions, batch)
+            
+            # optionally take training step
+            if not validate:
+                step_info = self._train_step(losses)
+                info.update(step_info)
+            
+            # store losses
+            info["losses"] = losses
+            
         return info
 
     def _compute_losses(self, predictions, batch):
@@ -195,8 +211,8 @@ class FlowMatching(PolicyAlgo):
         bz = batch["actions"].shape[0]
         t = torch.rand(bz, device=self.device)
         
-        # ensure actions are on the correct device
-        actions = batch["actions"].to(self.device)
+        # ensure actions are on the correct device and float32
+        actions = batch["actions"].to(self.device).float()
         
         # sample noise 
         noise = torch.randn_like(actions)
@@ -208,16 +224,32 @@ class FlowMatching(PolicyAlgo):
         # target velocity: u_t = action - noise
         u_t = actions - noise
         
-        # encode observations - use only current timestep to avoid time dimension issues
-        obs_dict_current = {k: batch["obs"][k][:, 0] for k in batch["obs"]}  # [B, obs_dim]
-        obs_feats = self.nets["policy"]["obs_encoder"](obs=obs_dict_current)  # [B, obs_dim]
+        # For observation encoding, we need to handle the temporal stacking properly
+        # The encoder expects observations from a single timestep, but we have observation_horizon timesteps
+        # We'll encode each timestep separately and concatenate the features
+        
+        all_obs_feats = []
+        for t_idx in range(self.observation_horizon):
+            obs_dict_t = {}
+            for k in batch["obs"]:
+                # Extract observation at timestep t_idx
+                obs_t = batch["obs"][k][:, t_idx].to(self.device).float()
+                obs_dict_t[k] = obs_t
+            
+            # Encode this timestep's observations
+            obs_feats_t = self.nets["policy"]["obs_encoder"](obs=obs_dict_t)
+            all_obs_feats.append(obs_feats_t)
+        
+        # Concatenate features from all timesteps
+        obs_feats = torch.cat(all_obs_feats, dim=-1)  # [B, obs_dim * observation_horizon]
         
         # create time embeddings
         time_emb = self.nets["policy"]["time_embedding"](t)  # [B, 256]
         
-        # flatten actions and observations for processing
-        actions_flat = x_t.view(bz, -1)  # [B, T*A]
-        obs_flat = obs_feats.view(bz, -1)  # [B, obs_dim]
+        # flatten actions and observations for processing - ensure float32
+        actions_flat = x_t.view(bz, -1).float()  # [B, T*A]
+        obs_flat = obs_feats.view(bz, -1).float()  # [B, obs_features * observation_horizon] 
+        time_emb = time_emb.float()  # ensure time embedding is float32
         
         # concatenate features: [actions, observations, time]
         features = torch.cat([actions_flat, obs_flat, time_emb], dim=-1)  # [B, input_dim]
@@ -235,6 +267,25 @@ class FlowMatching(PolicyAlgo):
         losses["action_loss"] = flow_loss  # for compatibility with other algos
         
         return losses
+
+    def _train_step(self, losses):
+        """
+        Internal helper function for FlowMatching algo class. Perform backpropagation on the
+        loss tensors in @losses to update networks.
+
+        Args:
+            losses (dict): dictionary of losses computed over the batch, from @_compute_losses
+        """
+        # gradient step
+        info = OrderedDict()
+        policy_grad_norms = TorchUtils.backprop_for_loss(
+            net=self.nets["policy"],
+            optim=self.optimizers["policy"],
+            loss=losses["action_loss"],
+            max_grad_norm=self.global_config.train.max_grad_norm,
+        )
+        info["policy_grad_norms"] = policy_grad_norms
+        return info
 
     def _forward_training(self, batch):
         """
@@ -290,10 +341,20 @@ class FlowMatching(PolicyAlgo):
         """
         assert not self.nets.training
         
+        # update observation queue with current observation
+        self.obs_queue.append(obs_dict)
+        
+        # if observation queue is not full, pad with the first observation
+        if len(self.obs_queue) < self.observation_horizon:
+            # For first few steps, repeat the first observation to fill the queue
+            obs_to_repeat = self.obs_queue[0]
+            while len(self.obs_queue) < self.observation_horizon:
+                self.obs_queue.appendleft(obs_to_repeat)
+        
         # use action chunking for temporal consistency
         if len(self.action_queue) == 0:
-            # generate new action chunk using ODE solver
-            action_chunk = self._solve_ode(obs_dict, goal_dict)
+            # generate new action chunk using ODE solver with observation history
+            action_chunk = self._solve_ode(self.obs_queue, goal_dict)
             # add actions to queue (only up to action_horizon for execution)
             for i in range(min(self.action_horizon, action_chunk.shape[1])):
                 if len(self.action_queue) < self.action_horizon:
@@ -304,20 +365,21 @@ class FlowMatching(PolicyAlgo):
             return self.action_queue.popleft()
         else:
             # fallback: generate single action
-            return self._solve_ode(obs_dict, goal_dict)[:, 0]
+            return self._solve_ode(self.obs_queue, goal_dict)[:, 0]
 
-    def _solve_ode(self, obs_dict, goal_dict=None):
+    def _solve_ode(self, obs_queue, goal_dict=None):
         """
         Solve ODE using Euler method to generate actions from noise.
         
         Args:
-            obs_dict (dict): observations
+            obs_queue (deque): queue of observations with history
             goal_dict (dict): goals (optional)
             
         Returns:
             actions (torch.Tensor): generated action sequence [B, T, A]
         """
-        batch_size = list(obs_dict.values())[0].shape[0]
+        # Get batch size from the most recent observation
+        batch_size = list(obs_queue[-1].values())[0].shape[0]
         
         # start from random noise
         x_t = torch.randn(
@@ -327,9 +389,25 @@ class FlowMatching(PolicyAlgo):
         
         dt = 1.0 / self.num_inference_steps
         
-        # encode observations once
-        obs_feats = self.nets["policy"]["obs_encoder"](obs=obs_dict)  # [B, obs_dim]
-        obs_flat = obs_feats.view(batch_size, -1)  # [B, obs_dim]
+        # Process observation queue - each element in queue is a dict of observations at that timestep
+        all_obs_feats = []
+        for t_idx in range(self.observation_horizon):
+            obs_dict_t = {}
+            # Get observation at this timestep from the queue
+            obs_at_t = obs_queue[t_idx]
+            
+            # Filter and prepare observations for this timestep
+            for k in self.obs_shapes:
+                if k in obs_at_t:
+                    obs_dict_t[k] = obs_at_t[k].to(self.device).float()
+            
+            # Encode this timestep's observations
+            obs_feats_t = self.nets["policy"]["obs_encoder"](obs=obs_dict_t)
+            all_obs_feats.append(obs_feats_t)
+        
+        # Concatenate features from all timesteps
+        obs_feats = torch.cat(all_obs_feats, dim=-1)  # [B, obs_dim * observation_horizon]
+        obs_flat = obs_feats.view(batch_size, -1)
         
         # Euler integration: x_{t+dt} = x_t + dt * v_θ(x_t, t)
         for step in range(self.num_inference_steps):
@@ -338,10 +416,10 @@ class FlowMatching(PolicyAlgo):
             
             with torch.no_grad():
                 # create time embeddings
-                time_emb = self.nets["policy"]["time_embedding"](t_tensor)  # [B, 256]
+                time_emb = self.nets["policy"]["time_embedding"](t_tensor).float()  # [B, 256]
                 
                 # flatten actions for processing
-                actions_flat = x_t.view(batch_size, -1)  # [B, T*A]
+                actions_flat = x_t.view(batch_size, -1).float()  # [B, T*A]
                 
                 # concatenate features: [actions, observations, time]
                 features = torch.cat([actions_flat, obs_flat, time_emb], dim=-1)  # [B, input_dim]
@@ -358,10 +436,11 @@ class FlowMatching(PolicyAlgo):
 
     def reset(self):
         """
-        Reset the action queue and any other stateful components.
+        Reset the action queue, observation queue, and any other stateful components.
         """
         super(FlowMatching, self).reset()
         self.action_queue.clear()
+        self.obs_queue = deque(maxlen=self.observation_horizon)
 
 
 @register_algo_factory_func("flow_matching")
