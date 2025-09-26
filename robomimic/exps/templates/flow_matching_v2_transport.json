@@ -25,7 +25,6 @@
         "render": false,
         "render_video": true,
         "keep_all_videos": false,
-        "_demo_id_to_start_indices": 5,
         "rollout": {
             "enabled": true,
             "n": 50,

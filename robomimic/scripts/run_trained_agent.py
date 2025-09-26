@@ -98,15 +98,30 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
     assert not (render and (video_writer is not None))
 
     policy.start_episode()
-    obs = env.reset()
     
-    # Apply manual pose correction if available
-    if hasattr(env, '_correct_pose_fn') or (hasattr(env, 'env') and hasattr(env.env, '_correct_pose_fn')):
-        correct_fn = getattr(env, '_correct_pose_fn', None) or getattr(env.env, '_correct_pose_fn', None)
-        if hasattr(env.env, 'env'):
-            correct_fn = getattr(env.env.env, '_correct_pose_fn', correct_fn)
-        if correct_fn:
-            correct_fn(env)
+    # Handle reset differently based on wrapper type
+    if type(env).__name__ == 'FrameStackWrapper':
+        print("🎯 Handling FrameStackWrapper reset for randomization")
+        obs = env.reset()  # This will call the underlying env's reset through wrapper chain
+    else:
+        obs = env.reset()
+    
+    # Apply manual pose correction if available - check all wrapper layers
+    correction_applied = False
+    env_layers = [env]
+    current_env = env
+    while hasattr(current_env, 'env'):
+        current_env = current_env.env
+        env_layers.append(current_env)
+    
+    for layer_env in env_layers:
+        if hasattr(layer_env, '_correct_pose_fn'):
+            correct_fn = layer_env._correct_pose_fn
+            if correct_fn:
+                correct_fn(env)
+                print("✅ Applied pose correction after reset")
+                correction_applied = True
+                break
     
     state_dict = env.get_state()
 
@@ -287,12 +302,22 @@ def run_trained_agent(args):
         try:
             print("🔧 Attempting to modify placement_initializer after creation...")
             
-            # Get the base robosuite environment
+            # Get the base robosuite environment and detect wrapper chain
             base_env = env
-            if hasattr(env, 'env'):
-                base_env = env.env
-            if hasattr(base_env, 'env'):
+            env_chain = []
+            framestack_wrapper = None
+            
+            # Check if this is a FrameStackWrapper
+            if type(env).__name__ == 'FrameStackWrapper':
+                framestack_wrapper = env
+                print("🎯 Detected FrameStackWrapper - will handle reset carefully")
+            
+            # Traverse wrapper chain
+            while hasattr(base_env, 'env'):
+                env_chain.append(type(base_env).__name__)
                 base_env = base_env.env
+            env_chain.append(type(base_env).__name__)
+            print(f"🔍 Environment wrapper chain: {' -> '.join(env_chain)}")
                 
             if hasattr(base_env, 'placement_initializer'):
                 print(f"📍 Current placement_initializer: {type(base_env.placement_initializer)}")
