@@ -99,10 +99,26 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
 
     policy.start_episode()
     obs = env.reset()
+    
+    # Apply manual pose correction if available
+    if hasattr(env, '_correct_pose_fn') or (hasattr(env, 'env') and hasattr(env.env, '_correct_pose_fn')):
+        correct_fn = getattr(env, '_correct_pose_fn', None) or getattr(env.env, '_correct_pose_fn', None)
+        if hasattr(env.env, 'env'):
+            correct_fn = getattr(env.env.env, '_correct_pose_fn', correct_fn)
+        if correct_fn:
+            correct_fn(env)
+    
     state_dict = env.get_state()
 
-    # hack that is necessary for robosuite tasks for deterministic action playback
-    obs = env.reset_to(state_dict)
+    # IMPORTANT: The reset_to() call was causing identical initial states!
+    # 
+    # Original behavior (deterministic):
+    # obs = env.reset_to(state_dict)
+    #
+    # New behavior (allows seed-based randomization):
+    # We skip reset_to() to let env.reset() use the current seed
+    
+    print(f"🔄 Environment reset without reset_to() - allowing natural randomization")
 
     results = {}
     video_count = 0  # video frame counter
@@ -139,6 +155,9 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
 
             # play action
             next_obs, r, done, _ = env.step(act)
+            # sleep for 0.1s
+            # time.sleep(0.1)  # 可以调整为0.1秒以减慢渲染速度，便于观察
+            
             # print("r: ", r, "done: ", done)  # 打印奖励和done信息
 
             # compute reward
@@ -152,7 +171,7 @@ def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5,
                 if video_count % video_skip == 0:
                     video_img = []
                     for cam_name in camera_names:
-                        video_img.append(env.render(mode="rgb_array", height=512, width=512, camera_name=cam_name))
+                        video_img.append(env.render(mode="rgb_array", height=480, width=640, camera_name=cam_name))
                     video_img = np.concatenate(video_img, axis=1) # concatenate horizontally
                     video_writer.append_data(video_img)
                 video_count += 1
@@ -231,20 +250,189 @@ def run_trained_agent(args):
         # read horizon from config
         config, _ = FileUtils.config_from_checkpoint(ckpt_dict=ckpt_dict)
         rollout_horizon = config.experiment.rollout.horizon
-
-    # create environment from saved checkpoint
-    env, _ = FileUtils.env_from_checkpoint(
-        ckpt_dict=ckpt_dict, 
-        env_name=args.env, 
-        render=args.render, 
-        render_offscreen=(args.video_path is not None), 
-        verbose=True,
-    )
-
+        
     # maybe set seed
     if args.seed is not None:
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
+    
+    # create environment from saved checkpoint
+    # MODIFICATION: Enable random object placement when seed is provided
+    if args.seed is not None:
+        print("🎲 Modifying environment to use random object placement...")
+        
+        # Get env metadata and modify it to use random placement
+        env_meta = ckpt_dict["env_metadata"].copy()
+        env_kwargs = env_meta["env_kwargs"].copy()
+        
+        # TwoArmTransport doesn't accept placement_initializer parameter
+        # We'll modify it after environment creation instead
+        # env_kwargs["placement_initializer"] = "UniformRandomSampler"  # This doesn't work!
+        
+        # Update the metadata
+        env_meta["env_kwargs"] = env_kwargs
+        ckpt_dict_modified = ckpt_dict.copy() 
+        ckpt_dict_modified["env_metadata"] = env_meta
+        
+        # Create environment with original parameters first
+        env, _ = FileUtils.env_from_checkpoint(
+            ckpt_dict=ckpt_dict, 
+            env_name=args.env, 
+            render=args.render, 
+            render_offscreen=(args.video_path is not None), 
+            verbose=True,
+        )
+        
+        # Now try to modify the placement_initializer after creation
+        try:
+            print("🔧 Attempting to modify placement_initializer after creation...")
+            
+            # Get the base robosuite environment
+            base_env = env
+            if hasattr(env, 'env'):
+                base_env = env.env
+            if hasattr(base_env, 'env'):
+                base_env = base_env.env
+                
+            if hasattr(base_env, 'placement_initializer'):
+                print(f"📍 Current placement_initializer: {type(base_env.placement_initializer)}")
+                
+                # Try to replace with UniformRandomSampler
+                from robosuite.utils.placement_samplers import UniformRandomSampler
+                
+                # Create new random sampler with corrected object initial pose
+                print("🔧 Attempting to fix object initial pose...")
+                try:
+                    # Try setting base_rotation to ensure correct initial pose
+                    new_sampler = UniformRandomSampler(
+                        name="RandomObjectSampler",
+                        mujoco_objects=base_env.model.mujoco_objects,
+                        x_range=[-0.15, 0.15],
+                        y_range=[-0.15, 0.15],
+                        rotation=(0, 2 * 3.14159),
+                        rotation_axis='z',  # Rotate around Z-axis
+                        ensure_object_boundary_in_range=True,
+                        ensure_valid_placement=True,
+                        reference_pos=[0, 0, 0.85],
+                        z_offset=0.03,
+                        base_rotation=np.array([0.707, 0.707, 0.0, 0.0]),  # Correct lying pose
+                    )
+                    print("✅ Success: Set base_rotation parameter")
+                except Exception as e1:
+                    # Fallback: will manually correct pose after reset
+                    new_sampler = UniformRandomSampler(
+                        name="RandomObjectSampler",
+                        mujoco_objects=base_env.model.mujoco_objects,
+                        x_range=[-0.15, 0.15],
+                        y_range=[-0.15, 0.15],
+                        rotation=(0, 2 * 3.14159),
+                        rotation_axis='z',
+                        ensure_object_boundary_in_range=True,
+                        ensure_valid_placement=True,
+                        reference_pos=[0, 0, 0.85],
+                        z_offset=0.03,
+                    )
+                    print(f"⚠️ base_rotation failed: {e1}")
+                    print("Will manually correct object pose after reset")
+                
+                # Replace the initializer
+                base_env.placement_initializer = new_sampler
+                print("✅ Successfully replaced with UniformRandomSampler!")
+                
+                # Add manual pose correction function for reset
+                def correct_object_pose_after_reset(env):
+                    """Manually correct object pose after reset"""
+                    try:
+                        sim = base_env.sim
+                        for name_id in range(sim.model.nbody):
+                            body_name = sim.model.body_id2name(name_id)
+                            if body_name and 'payload_root' in body_name:
+                                # Set lying pose + random rotation
+                                import random
+                                
+                                # Random rotation angle around Z-axis
+                                random_angle = random.uniform(0, 2 * np.pi)
+                                
+                                # Quaternion for Z-axis rotation: [cos(θ/2), 0, 0, sin(θ/2)]
+                                cos_half = np.cos(random_angle / 2)
+                                sin_half = np.sin(random_angle / 2)
+                                z_rotation = np.array([cos_half, 0, 0, sin_half])
+                                
+                                # Base lying pose
+                                base_lying = np.array([0.707, 0.707, 0, 0])
+                                
+                                # Quaternion multiplication: first lie down, then rotate around Z
+                                def quat_multiply(q1, q2):
+                                    w1, x1, y1, z1 = q1
+                                    w2, x2, y2, z2 = q2
+                                    return np.array([
+                                        w1*w2 - x1*x2 - y1*y2 - z1*z2,
+                                        w1*x2 + x1*w2 + y1*z2 - z1*y2,
+                                        w1*y2 - x1*z2 + y1*w2 + z1*x2,
+                                        w1*z2 + x1*y2 - y1*x2 + z1*w2
+                                    ])
+                                
+                                correct_quat = quat_multiply(z_rotation, base_lying)
+                                
+                                for jnt_id in range(sim.model.njnt):
+                                    if sim.model.jnt_bodyid[jnt_id] == name_id:
+                                        joint_type = sim.model.jnt_type[jnt_id]
+                                        if joint_type == 0:  # free joint
+                                            qpos_addr = sim.model.jnt_qposadr[jnt_id]
+                                            current_pos = sim.data.body_xpos[name_id].copy()
+                                            # Set position and rotation [x,y,z,qw,qx,qy,qz]
+                                            sim.data.qpos[qpos_addr:qpos_addr+3] = current_pos
+                                            sim.data.qpos[qpos_addr+3:qpos_addr+7] = correct_quat
+                                            break
+                                break
+                        sim.forward()
+                    except Exception as e:
+                        print(f"⚠️ Manual pose correction failed: {e}")
+                
+                # Store the correction function for later use
+                base_env._correct_pose_fn = correct_object_pose_after_reset
+            else:
+                print("❌ Environment has no placement_initializer attribute")
+                
+        except Exception as e:
+            print(f"⚠️ Failed to modify placement_initializer: {e}")
+            print("🔄 Continuing with original placement behavior...")
+    else:
+        # No seed provided, use original deterministic environment
+        env, _ = FileUtils.env_from_checkpoint(
+            ckpt_dict=ckpt_dict, 
+            env_name=args.env, 
+            render=args.render, 
+            render_offscreen=(args.video_path is not None), 
+            verbose=True,
+        )
+    
+    # Try to enable randomization in the environment if seed is provided
+    if args.seed is not None:
+        # For robosuite environments, try to enable randomization
+        if hasattr(env, 'env'):  # wrapped environment
+            base_env = env.env
+        else:
+            base_env = env
+            
+        # Try to set randomization parameters if they exist
+        if hasattr(base_env, 'randomize_domain'):
+            try:
+                base_env.randomize_domain(True)
+                print("Enabled domain randomization for varied initial states")
+            except:
+                pass
+        
+        # For robosuite, try to enable object placement randomization
+        if hasattr(base_env, 'use_object_obs') and hasattr(base_env, '_get_reference'):
+            try:
+                # Enable randomization parameters if they exist
+                if hasattr(base_env, 'placement_initializer'):
+                    print("Environment has placement_initializer - initial states may vary")
+                if hasattr(base_env, 'object_placement_initializer'):
+                    print("Environment has object_placement_initializer - object positions may vary")
+            except:
+                pass
 
     # maybe create video writer
     video_writer = None
@@ -260,6 +448,17 @@ def run_trained_agent(args):
 
     rollout_stats = []
     for i in range(rollout_num_episodes):
+        # set seed for each rollout if provided to ensure different initial states
+        if args.seed is not None:
+            episode_seed = args.seed + i  # different seed for each episode
+            np.random.seed(episode_seed)
+            torch.manual_seed(episode_seed)
+            # also try to seed the environment if it has a seed method
+            if hasattr(env, 'seed') and callable(getattr(env, 'seed', None)):
+                env.seed(episode_seed)
+            elif hasattr(env, 'env') and hasattr(env.env, 'seed') and callable(getattr(env.env, 'seed', None)):
+                env.env.seed(episode_seed)
+        
         stats, traj = rollout(
             policy=policy, 
             env=env, 
